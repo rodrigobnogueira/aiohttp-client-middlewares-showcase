@@ -6,12 +6,17 @@ a named scenario rather than a stack trace in the middle of a demo.
 """
 
 import asyncio
+import io
+import random
 import time
-from typing import Awaitable, Callable
+from collections import Counter
+from typing import AsyncIterator, Awaitable, Callable
 
 import aiohttp
 from aiohttp import web
 from aiohttp_client_middlewares import (
+    BearerAuthMiddleware,
+    BearerToken,
     DigestAuthMiddleware,
     RateLimiter,
     RateLimitMiddleware,
@@ -19,6 +24,7 @@ from aiohttp_client_middlewares import (
 )
 
 from .digest_server import ALGORITHMS, DigestServer
+from .token_server import RefreshTokenClient, TokenServer
 
 Scenario = Callable[[], Awaitable[str]]
 _SCENARIOS: list[tuple[str, str, Scenario]] = []
@@ -661,7 +667,324 @@ async def rate_validation() -> str:
     return f"{len(rejected)} invalid configurations rejected"
 
 
-# --- The two together --------------------------------------------------------
+# --- Bearer tokens -----------------------------------------------------------
+
+
+async def _statuses(session: aiohttp.ClientSession, url: str, count: int) -> Counter[int]:
+    async def status() -> int:
+        async with session.get(url) as resp:
+            return resp.status
+
+    return Counter(await asyncio.gather(*(status() for _ in range(count))))
+
+
+@scenario("bearer", "concurrent requests share one refresh")
+async def bearer_shared_refresh() -> str:
+    server = TokenServer(delay=0.05)
+    async with _Server(server.app()) as site:
+        bearer = BearerAuthMiddleware(RefreshTokenClient(site.url), origins=[site.url])
+        async with aiohttp.ClientSession(middlewares=(bearer,)) as session:
+            first = await _statuses(session, f"{site.url}/x", 50)
+            server.revoke_access_token()
+            second = await _statuses(session, f"{site.url}/x", 50)
+    if first != {200: 50} or second != {200: 50}:
+        raise AssertionError(f"got {first} then {second}, want 50 x 200 twice")
+    if server.refreshes != 2:
+        raise AssertionError(f"{server.refreshes} refreshes, want 2")
+    return "2 x 50 requests, a revocation in between, 2 refreshes"
+
+
+@scenario("bearer", "a token is renewed before the server rejects it")
+async def bearer_renewed_early() -> str:
+    server = TokenServer(lifetime=0.4)
+    async with _Server(server.app()) as site:
+        bearer = BearerAuthMiddleware(
+            RefreshTokenClient(site.url), origins=[site.url], leeway=0.2
+        )
+        async with aiohttp.ClientSession(middlewares=(bearer,)) as session:
+            for _ in range(20):
+                async with session.get(f"{site.url}/x") as resp:
+                    assert resp.status == 200
+                await asyncio.sleep(0.05)
+    if server.rejections or server.refreshes < 3:
+        raise AssertionError(
+            f"{server.rejections} rejections, {server.refreshes} refreshes"
+        )
+    return f"{server.refreshes} tokens over 1 s, no request rejected"
+
+
+@scenario("bearer", "a repeatable body arrives whole after a 401")
+async def bearer_bodies_resent() -> str:
+    def multipart() -> aiohttp.MultipartWriter:
+        writer = aiohttp.MultipartWriter("form-data")
+        writer.append("part")
+        return writer
+
+    async def stream() -> AsyncIterator[bytes]:
+        yield b"chunk"
+
+    large = b"x" * 5_000_000
+    resent = {
+        "bytes": {"data": b"x" * 5_000},
+        "str": {"data": "text"},
+        "json": {"json": {"a": 1}},
+        "form": {"data": {"a": "1"}},
+        "compressed": {"data": b"x" * 5_000, "compress": True},
+        "chunked": {"data": b"x" * 5_000, "chunked": True},
+    }
+    returned = {
+        "file": {"data": io.BytesIO(b"file")},
+        "async generator": {"data": stream()},
+        "multipart": {"data": multipart()},
+    }
+    server = TokenServer()
+    async with _Server(server.app()) as site:
+        bearer = BearerAuthMiddleware(RefreshTokenClient(site.url), origins=[site.url])
+        async with aiohttp.ClientSession(middlewares=(bearer,)) as session:
+            assert await _statuses(session, f"{site.url}/x", 1) == {200: 1}
+            for name, kwargs in resent.items():
+                server.revoke_access_token()
+                async with session.post(f"{site.url}/x", **kwargs) as resp:  # type: ignore[arg-type]
+                    status = resp.status
+                (_, _, sent), (_, _, again) = server.requests[-2:]
+                if status != 200 or sent != again or not sent:
+                    raise AssertionError(f"{name}: {status}, {sent} then {again} bytes")
+            # The server answers without reading 5 MB that are still on their way.
+            server.revoke_access_token()
+            async with session.post(f"{site.url}/early", data=large) as resp:
+                if resp.status != 200 or await resp.text() != "5000000":
+                    raise AssertionError(f"early 401 to a large body: {resp.status}")
+            for name, kwargs in returned.items():
+                server.revoke_access_token()
+                async with session.post(f"{site.url}/x", **kwargs) as resp:  # type: ignore[arg-type]
+                    if resp.status != 401:
+                        raise AssertionError(f"{name}: got {resp.status}, want the 401")
+                if await _statuses(session, f"{site.url}/x", 1) != {200: 1}:
+                    raise AssertionError(f"the request after a {name} did not recover")
+    return f"resent: {', '.join(resent)}, 5 MB; 401 returned: {', '.join(returned)}"
+
+
+@scenario("bearer", "a redirect to another origin carries no token")
+async def bearer_redirect() -> str:
+    server, other = TokenServer(), TokenServer()
+    async with _Server(server.app()) as site, _Server(other.app()) as elsewhere:
+
+        async def redirect(request: web.Request) -> web.Response:
+            raise web.HTTPTemporaryRedirect(f"{elsewhere.url}/target")
+
+        app = web.Application()
+        app.router.add_get("/", redirect)
+        async with _Server(app) as entry:
+            bearer = BearerAuthMiddleware(
+                RefreshTokenClient(site.url), origins=[site.url, entry.url]
+            )
+            async with aiohttp.ClientSession(middlewares=(bearer,)) as session:
+                async with session.get(entry.url) as resp:
+                    assert resp.status == 401
+    if other.requests != [("/target", None, 0)]:
+        raise AssertionError(f"the other origin saw {other.requests}")
+    return "the other origin saw no Authorization header"
+
+
+@scenario("bearer", "a WebSocket handshake gets a new token too")
+async def bearer_websocket() -> str:
+    server = TokenServer()
+    async with _Server(server.app()) as site:
+        ws_origin = site.url.replace("http", "ws")
+        bearer = BearerAuthMiddleware(RefreshTokenClient(site.url), origins=[ws_origin])
+        async with aiohttp.ClientSession(middlewares=(bearer,)) as session:
+            for _ in range(2):
+                async with session.ws_connect(f"{ws_origin}/ws") as ws:
+                    assert await ws.receive_str() == "hello"
+                server.revoke_access_token()
+    if server.refreshes != 2:
+        raise AssertionError(f"{server.refreshes} refreshes, want 2")
+    return "connected before and after a revocation"
+
+
+@scenario("bearer", "a rejected refresh token raises instead of hanging")
+async def bearer_refresh_rejected() -> str:
+    server = TokenServer()
+    server.grant_revoked = True
+    async with _Server(server.app()) as site:
+        # The token endpoint is on the listed origin, which is where a
+        # middleware that waits for its own lock would never return.
+        bearer = BearerAuthMiddleware(RefreshTokenClient(site.url), origins=[site.url])
+        async with aiohttp.ClientSession(middlewares=(bearer,)) as session:
+            try:
+                async with asyncio.timeout(5):
+                    await _statuses(session, f"{site.url}/x", 1)
+            except aiohttp.ClientResponseError as exc:
+                return f"the caller gets the {exc.status} from the token endpoint"
+    raise AssertionError("no error reached the caller")
+
+
+@scenario("bearer", "timeouts, revocations and expiry never lose the grant")
+async def bearer_soak() -> str:
+    """Any second use of a refresh token would lock the client out for good."""
+    server = TokenServer(lifetime=0.3, delay=0.01)
+    outcomes: Counter[str] = Counter()
+    rng = random.Random(42)
+    async with _Server(server.app()) as site:
+        bearer = BearerAuthMiddleware(
+            RefreshTokenClient(site.url), origins=[site.url], leeway=0.1
+        )
+
+        async def user(session: aiohttp.ClientSession) -> None:
+            for _ in range(50):
+                timeout = aiohttp.ClientTimeout(total=rng.choice((0.005, 10, 10, 10)))
+                try:
+                    async with session.get(f"{site.url}/x", timeout=timeout) as resp:
+                        outcomes[str(resp.status)] += 1
+                except TimeoutError:
+                    outcomes["timeout"] += 1
+                await asyncio.sleep(rng.random() * 0.03)
+
+        async def revoke() -> None:
+            while True:
+                await asyncio.sleep(0.11)
+                server.revoke_access_token()
+
+        async with aiohttp.ClientSession(middlewares=(bearer,)) as session:
+            revoking = asyncio.create_task(revoke())
+            await asyncio.gather(*(user(session) for _ in range(30)))
+            revoking.cancel()
+            final = await _statuses(session, f"{site.url}/x", 1)
+    if server.grant_revoked or final != {200: 1}:
+        raise AssertionError(f"locked out: {outcomes}")
+    if not outcomes["timeout"]:
+        raise AssertionError("no request timed out, so this proved nothing")
+    # A 401 can still come through: the token fetched for a request may be
+    # revoked again before that request is sent.
+    return f"{dict(outcomes)}, {server.refreshes} refreshes, grant intact"
+
+
+@scenario("bearer", "a token endpoint outage does not break a valid token")
+async def bearer_outage_before_expiry() -> str:
+    """The renewal starts early so that there is time for it to fail.
+
+    With a leeway of 3599.8 s the renewal is due 0.2 s in, while the server
+    goes on accepting the token for an hour.
+    """
+    server = TokenServer(lifetime=3600)
+    async with _Server(server.app()) as site:
+        bearer = BearerAuthMiddleware(
+            RefreshTokenClient(site.url), origins=[site.url], leeway=3599.8
+        )
+        async with aiohttp.ClientSession(middlewares=(bearer,)) as session:
+            assert await _statuses(session, f"{site.url}/x", 1) == {200: 1}
+            await asyncio.sleep(0.3)
+            server.outage = True
+            try:
+                during = await _statuses(session, f"{site.url}/x", 1)
+            except aiohttp.ClientResponseError as exc:
+                raise AssertionError(
+                    f"the request failed with the token endpoint's {exc.status}, "
+                    "although its token is valid for another hour"
+                ) from exc
+    if during != {200: 1}:
+        raise AssertionError(f"got {during}, want a 200")
+    return "the current token stays in use until it really expires"
+
+
+@scenario("bearer", "an unusable token is refused where it is built")
+async def bearer_token_validation() -> str:
+    """Values that a JSON answer can hold, and that mypy sees as ``Any``.
+
+    Some token endpoints send ``expires_in`` as a string. A missing
+    ``access_token`` read with ``.get()`` is ``None``, and a token read from a
+    file often ends in a newline.
+    """
+    accepted = []
+    for kwargs in (
+        {"value": "token", "expires_in": "3600"},
+        {"value": "token", "expires_in": float("nan")},
+        {"value": None},
+        {"value": ""},
+        {"value": "token\n"},
+    ):
+        try:
+            BearerToken(**kwargs)
+        except (TypeError, ValueError):
+            continue
+        accepted.append(kwargs)
+    if accepted:
+        raise AssertionError(f"BearerToken accepted {accepted}")
+    return "wrong types, NaN, empty values and control characters refused"
+
+
+@scenario("bearer", "closing the session during a refresh loses the grant")
+async def bearer_session_closed_during_refresh() -> str:
+    """A refresh runs on the session of the request that started it.
+
+    A timeout alone does not interrupt it, but closing that session does. The
+    server has spent the refresh token by then, so another session that shares
+    the middleware is locked out. The documentation says so, and suggests a
+    session for ``fetch_token`` alone when the others are short-lived.
+    """
+    server = TokenServer(delay=0.2)
+    async with _Server(server.app()) as site:
+
+        async def post(session: aiohttp.ClientSession, timeout: float) -> int:
+            limit = aiohttp.ClientTimeout(total=timeout)
+            async with session.post(f"{site.url}/x", timeout=limit) as resp:
+                return resp.status
+
+        bearer = BearerAuthMiddleware(RefreshTokenClient(site.url), origins=[site.url])
+        async with aiohttp.ClientSession(middlewares=(bearer,)) as lasting:
+            async with aiohttp.ClientSession(middlewares=(bearer,)) as brief:
+                first = asyncio.create_task(post(brief, timeout=0.05))
+                await asyncio.sleep(0.02)
+                waiting = asyncio.create_task(post(lasting, timeout=10))
+                await asyncio.wait({first})
+                assert isinstance(first.exception(), TimeoutError)
+            await asyncio.wait({waiting})
+            interrupted = waiting.exception()
+            await asyncio.sleep(0.3)
+            try:
+                await _statuses(lasting, f"{site.url}/x", 1)
+            except aiohttp.ClientResponseError as exc:
+                status = exc.status
+            else:
+                raise AssertionError("the other session recovered; update this scenario")
+    if not isinstance(interrupted, aiohttp.ServerDisconnectedError):
+        raise AssertionError(f"the waiting request got {interrupted!r}")
+    return f"the other session gets a {type(interrupted).__name__}, then {status}s"
+
+
+@scenario("bearer", "a task started by fetch_token never sends a token")
+async def bearer_background_task() -> str:
+    """The exemption for ``fetch_token`` follows the tasks that it starts.
+
+    That is what lets it use the session from a child task. It also covers a
+    worker that ``fetch_token`` starts and leaves running, for as long as the
+    worker lives, as the documentation warns.
+    """
+    server = TokenServer()
+    later = asyncio.Event()
+    async with _Server(server.app()) as site:
+        refresh = RefreshTokenClient(site.url)
+        workers: list[asyncio.Task[Counter[int]]] = []
+
+        async def worker(session: aiohttp.ClientSession) -> Counter[int]:
+            await later.wait()
+            return await _statuses(session, f"{site.url}/worker", 1)
+
+        async def fetch_token(session: aiohttp.ClientSession) -> BearerToken:
+            workers.append(asyncio.create_task(worker(session)))
+            return await refresh(session)
+
+        bearer = BearerAuthMiddleware(fetch_token, origins=[site.url])
+        async with aiohttp.ClientSession(middlewares=(bearer,)) as session:
+            assert await _statuses(session, f"{site.url}/x", 1) == {200: 1}
+            later.set()
+            result = await workers[0]
+    if result != {401: 1} or server.requests[-1][:2] != ("/worker", None):
+        raise AssertionError(f"got {result}; last request {server.requests[-1]}")
+    return "the worker's request went out with no token and got a 401"
+
+
+# --- Together ----------------------------------------------------------------
 
 
 @scenario("combined", "digest replays are throttled when listed last")
@@ -688,3 +1011,24 @@ async def combined_ordering() -> str:
     if elapsed < 0.02:
         raise AssertionError(f"the replay was not throttled: {elapsed:.3f}s")
     return f"{retry_attempts} wire requests, {elapsed * 1000:.0f} ms, replay throttled"
+
+
+@scenario("combined", "bearer and rate limiting work in either order")
+async def combined_bearer_ordering() -> str:
+    """Token requests skip the bearer middleware only, so they are throttled too."""
+    for bearer_first in (True, False):
+        server = TokenServer()
+        async with _Server(server.app()) as site:
+            bearer = BearerAuthMiddleware(RefreshTokenClient(site.url), origins=[site.url])
+            limiter = RateLimitMiddleware(TokenBucket(rate=500.0, burst=1))
+            chain = (bearer, limiter) if bearer_first else (limiter, bearer)
+            # One connection: a resend that kept the first one would never get it.
+            async with aiohttp.ClientSession(
+                middlewares=chain, connector=aiohttp.TCPConnector(limit=1)
+            ) as session, asyncio.timeout(10):
+                first = await _statuses(session, f"{site.url}/x", 10)
+                server.revoke_access_token()
+                second = await _statuses(session, f"{site.url}/x", 10)
+        if first != {200: 10} or second != {200: 10} or server.refreshes != 2:
+            raise AssertionError(f"{first}, {second}, {server.refreshes} refreshes")
+    return "20 requests over one connection, 2 refreshes, both orders"

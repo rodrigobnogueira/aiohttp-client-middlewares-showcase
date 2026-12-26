@@ -32,7 +32,7 @@ CI as well as by hand.
 python -m venv .venv && . .venv/bin/activate
 pip install -e .
 python -m acm_showcase            # everything
-python -m acm_showcase digest     # one group: digest, rate-limit, combined
+python -m acm_showcase digest     # one group: digest, rate-limit, bearer, combined
 ```
 
 `pyproject.toml` and `requirements.txt` pin the library to `master`, not to a
@@ -76,9 +76,22 @@ use; `release()` returning a slot cancelled mid-sleep; `clone()` yielding
 independent state and a fresh instance of the caller's own class, including
 through `per_domain`; and every invalid configuration rejected up front.
 
-**Both together** — digest listed before rate limiting, so an authentication
-replay is throttled too, which is the ordering the library's own docs
-recommend.
+**Bearer tokens** — against a token endpoint that rotates refresh tokens and
+revokes the whole grant when one is used twice: concurrent requests sharing
+one refresh; renewal before expiry; bodies resent whole after a 401, or the
+401 returned when they cannot be; no token on a redirect to another origin;
+WebSocket handshakes; a refused refresh token; a soak with timeouts,
+revocations and short lifetimes at once; a token endpoint outage while the
+current token is still valid; and values from a JSON answer that cannot be a
+token. This branch pins the library to the branch of
+[aio-libs/aiohttp-client-middlewares#42][pr42]; go back to `master` once it
+is merged.
+
+[pr42]: https://github.com/aio-libs/aiohttp-client-middlewares/pull/42
+
+**Together** — digest or bearer with rate limiting. Digest is listed first, so
+an authentication replay is throttled too, which is the ordering the library's
+own docs recommend.
 
 ## Two things this turned up
 
@@ -106,6 +119,7 @@ throttling — which is exactly how it first failed on CI.
 | file | what it is |
 | --- | --- |
 | `acm_showcase/digest_server.py` | A configurable RFC 7616 digest server. Algorithm, `qop`, `realm`, `domain` and nonce expiry are all constructor arguments. |
+| `acm_showcase/token_server.py` | An API with an OAuth 2.0 token endpoint: rotation, reuse detection, outages. |
 | `acm_showcase/checks.py` | The scenarios, one function each, registered with a decorator. |
 | `acm_showcase/typing_usage.py` | Typed usage nothing imports, there to be checked by `mypy --strict`. |
 | `acm_showcase/__main__.py` | Runs them and reports. |

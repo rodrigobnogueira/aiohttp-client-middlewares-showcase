@@ -11,7 +11,15 @@ Run it with ``mypy acm_showcase/typing_usage.py``; nothing imports it.
 
 import asyncio
 
-from aiohttp_client_middlewares import RateLimiter, RateLimitMiddleware, TokenBucket
+from aiohttp import ClientSession
+from aiohttp_client_middlewares import (
+    BearerAuthMiddleware,
+    BearerToken,
+    RateLimiter,
+    RateLimitMiddleware,
+    TokenBucket,
+)
+from yarl import URL
 
 
 async def uses_the_whole_base_surface(limiter: RateLimiter) -> float:
@@ -121,3 +129,26 @@ async def awaits_through_the_base(limiter: RateLimiter) -> None:
     """``wait()`` is concrete on the base, so this needs no narrowing."""
     await limiter.wait(timeout=1.0)
     await limiter.wait()
+
+
+async def fetch_token(session: ClientSession) -> BearerToken:
+    return BearerToken(value="token", expires_in=3600)
+
+
+class FetchToken:
+    """A callable object, for a ``fetch_token`` that keeps a refresh token."""
+
+    async def __call__(self, session: ClientSession) -> BearerToken:
+        return BearerToken(value="token")
+
+
+def bearer_accepts_both() -> tuple[BearerAuthMiddleware, BearerAuthMiddleware]:
+    return (
+        BearerAuthMiddleware(fetch_token, origins=["https://api.example.com"]),
+        BearerAuthMiddleware(FetchToken(), origins=(URL("https://api.example.com"),)),
+    )
+
+
+def lifetime_is_a_number() -> BearerToken:
+    """A literal string is refused; one that comes out of JSON is ``Any``."""
+    return BearerToken(value="token", expires_in="3600")  # type: ignore[arg-type]
