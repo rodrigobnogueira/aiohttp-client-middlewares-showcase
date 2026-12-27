@@ -991,13 +991,12 @@ async def bearer_session_closed_during_refresh() -> str:
     return f"the other session gets a {type(interrupted).__name__}, then {status}s"
 
 
-@scenario("bearer", "a task started by fetch_token never sends a token")
+@scenario("bearer", "a task that outlives fetch_token gets a token")
 async def bearer_background_task() -> str:
-    """The exemption for ``fetch_token`` follows the tasks that it starts.
+    """Requests of ``fetch_token`` go without a token, also from its child tasks.
 
-    That is what lets it use the session from a child task. It also covers a
-    worker that ``fetch_token`` starts and leaves running, for as long as the
-    worker lives, as the documentation warns.
+    That must end with the call. Otherwise a worker that it starts and leaves
+    running would never send a token.
     """
     server = TokenServer()
     later = asyncio.Event()
@@ -1018,9 +1017,9 @@ async def bearer_background_task() -> str:
             assert await _statuses(session, f"{site.url}/x", 1) == {200: 1}
             later.set()
             result = await workers[0]
-    if result != {401: 1} or server.requests[-1][:2] != ("/worker", None):
+    if result != {200: 1} or server.requests[-1][:2] != ("/worker", "Bearer access-1"):
         raise AssertionError(f"got {result}; last request {server.requests[-1]}")
-    return "the worker's request went out with no token and got a 401"
+    return "the worker's request went out with the token"
 
 
 # --- Together ----------------------------------------------------------------
