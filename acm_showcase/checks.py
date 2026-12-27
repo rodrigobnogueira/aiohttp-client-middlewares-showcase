@@ -819,6 +819,45 @@ async def bearer_refresh_rejected() -> str:
     raise AssertionError("no error reached the caller")
 
 
+@scenario("bearer", "two middlewares on one token host do not block each other")
+async def bearer_shared_token_host() -> str:
+    """Each token request goes through the other middleware.
+
+    When both start at once, each could end up waiting for the other's token.
+    """
+    seen: list[str] = []
+
+    async def handler(request: web.Request) -> web.Response:
+        seen.append(request.headers.get("Authorization", "none"))
+        return web.Response()
+
+    def app() -> web.Application:
+        result = web.Application()
+        result.router.add_route("*", "/{tail:.*}", handler)
+        return result
+
+    async with _Server(app()) as one, _Server(app()) as two, _Server(app()) as login:
+
+        def middleware(name: str, api: str) -> BearerAuthMiddleware:
+            async def fetch_token(session: aiohttp.ClientSession) -> BearerToken:
+                async with session.post(f"{login.url}/token") as resp:
+                    assert resp.status == 200
+                return BearerToken(value=name)
+
+            return BearerAuthMiddleware(fetch_token, origins=[api, login.url])
+
+        chain = (middleware("one", one.url), middleware("two", two.url))
+        async with aiohttp.ClientSession(middlewares=chain) as session:
+            async with asyncio.timeout(5):
+                await asyncio.gather(
+                    _statuses(session, f"{one.url}/x", 5),
+                    _statuses(session, f"{two.url}/x", 5),
+                )
+    if (seen.count("Bearer one"), len(seen)) not in ((5, 12), (6, 12)):
+        raise AssertionError(f"the servers saw {seen}")
+    return "10 requests and 2 token requests, started at once"
+
+
 @scenario("bearer", "timeouts, revocations and expiry never lose the grant")
 async def bearer_soak() -> str:
     """Any second use of a refresh token would lock the client out for good."""
